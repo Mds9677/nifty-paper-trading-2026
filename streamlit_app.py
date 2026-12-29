@@ -2,65 +2,119 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime
+from supabase import create_client
 
 st.set_page_config(page_title="NIFTY SMART TRADER", layout="wide")
 
-# ---------------- SESSION STATE ----------------
-defaults = {
-    "balance": 100000.0,
-    "trades": [],
-    "open_trade": None,
-    "signals": {},
-    "selected_signal": None,
-    "market_price": 0.0,
-    "trade_counter": 0
-}
+# SUPABASE CONNECTION
+try:
+    supabase = create_client(
+        st.secrets["SUPABASE_URL"],
+        st.secrets["SUPABASE_KEY"]
+    )
+    connection_ok = True
+except Exception as e:
+    connection_ok = False
+    st.error("Database Connection Error")
+    st.code(str(e))
 
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
+if not connection_ok:
+    st.stop()
+
+# SESSION STATE
+if "open_trade" not in st.session_state:
+    st.session_state.open_trade = None
+
+if "signals" not in st.session_state:
+    st.session_state.signals = {}
+
+if "trade_counter" not in st.session_state:
+    st.session_state.trade_counter = 0
 
 
-# ---------------- STRATEGY ----------------
+# DATABASE HISTORY
+def get_history():
+    result = (
+        supabase.table("paper_trades")
+        .select("*")
+        .order("id", desc=True)
+        .execute()
+    )
+    return result.data or []
+
+
+def save_trade(trade, exit_price, reason):
+    pnl = (exit_price - trade["entry"]) * trade["quantity"]
+
+    record = {
+        "symbol": trade["symbol"],
+        "entry": trade["entry"],
+        "sl": trade["sl"],
+        "target": trade["target"],
+        "quantity": trade["quantity"],
+        "exit_price": exit_price,
+        "pnl": pnl,
+        "reason": reason,
+        "close_time": datetime.now().astimezone().isoformat()
+    }
+
+    supabase.table("paper_trades").insert(record).execute()
+    return pnl
+
+
+# CANDLE INPUT
 def parse_candles(raw):
     rows = []
+
     for line in raw.strip().splitlines():
         if not line.strip():
             continue
+
         values = [float(x.strip()) for x in line.split(",")]
+
         if len(values) != 4:
-            raise ValueError("ஒவ்வொரு வரியிலும் Open,High,Low,Close இருக்க வேண்டும்.")
+            raise ValueError("Use Open,High,Low,Close format")
+
         o, h, l, c = values
+
         if h < max(o, c, l) or l > min(o, c, h):
-            raise ValueError("Candle High / Low சரிபார்க்கவும்.")
+            raise ValueError("Invalid candle High/Low")
+
         rows.append({
-            "Open": o, "High": h, "Low": l, "Close": c
+            "Open": o,
+            "High": h,
+            "Low": l,
+            "Close": c
         })
+
     return pd.DataFrame(rows)
 
 
+# BUY STRATEGY
 def analyse(df, symbol):
     if len(df) < 4:
         return None
 
-    # கடைசி இரண்டு மெழுகுவர்த்திகள் பச்சையாக இருக்க வேண்டும்
     for second in range(len(df) - 1, 1, -1):
         first = second - 1
 
         c1 = df.iloc[first]
         c2 = df.iloc[second]
 
-        if not (c1["Close"] > c1["Open"]):
-            continue
-        if not (c2["Close"] > c2["Open"]):
-            continue
-        if not (c2["Close"] > c1["High"]):
+        if c1["Close"] <= c1["Open"]:
             continue
 
-        # முதல் பச்சை candle-க்கு முன் தொடர்ச்சியான சிவப்பு candles
+        if c2["Close"] <= c2["Open"]:
+            continue
+
+        if c2["Close"] <= c1["High"]:
+            continue
+
         red_start = first - 1
+
         while red_start >= 0:
             candle = df.iloc[red_start]
+
             if candle["Close"] < candle["Open"]:
                 red_start -= 1
             else:
@@ -73,6 +127,7 @@ def analyse(df, symbol):
             continue
 
         red_candles = df.iloc[red_start:first]
+
         entry = float(c2["Close"])
         sl = float(red_candles["Low"].min())
         risk = entry - sl
@@ -80,13 +135,11 @@ def analyse(df, symbol):
         if risk <= 0:
             continue
 
-        target = entry + (risk * 2)
-
         return {
             "symbol": symbol,
             "entry": entry,
             "sl": sl,
-            "target": target,
+            "target": entry + (risk * 2),
             "risk": risk,
             "red_count": red_count
         }
@@ -94,17 +147,12 @@ def analyse(df, symbol):
     return None
 
 
-# ---------------- HEADER ----------------
+# HEADER
 st.title("📈 NIFTY SMART TRADER")
-st.caption("Manual Candle Input | BUY Signals | Paper Trading")
+st.caption("BUY Signals | Paper Trading | Supabase Database")
 
-st.info(
-    "இது Manual Testing App. Live Market Data அல்லது "
-    "Dhan Order Connection இதில் இல்லை."
-)
+st.success("Database Connected Successfully")
 
-# ---------------- SETTINGS ----------------
-st.sidebar.header("Settings")
 quantity = st.sidebar.number_input(
     "Quantity (Units)",
     min_value=1,
@@ -119,30 +167,19 @@ starting_balance = st.sidebar.number_input(
     step=1000.0
 )
 
-if st.sidebar.button("Reset Paper Account"):
-    st.session_state.balance = float(starting_balance)
-    st.session_state.trades = []
-    st.session_state.open_trade = None
-    st.session_state.signals = {}
-    st.session_state.selected_signal = None
-    st.session_state.market_price = 0.0
-    st.rerun()
-
-
-# ---------------- CANDLE INPUT ----------------
-st.subheader("1. NIFTY Option Candles")
-
-st.write("ஒவ்வொரு வரியிலும்: Open,High,Low,Close")
+# CANDLE INPUT
+st.subheader("1. Option Candles")
+st.write("ஒவ்வொரு வரியிலும் Open,High,Low,Close கொடுக்கவும்.")
 
 ce_text = st.text_area(
     "NIFTY CE Candles",
-    height=150,
+    height=130,
     placeholder="100,101,98,99\n99,100,96,97\n97,98,94,95\n95,99,95,98\n98,103,97,102"
 )
 
 pe_text = st.text_area(
     "NIFTY PE Candles",
-    height=150,
+    height=130,
     placeholder="100,101,98,99\n99,100,96,97\n97,98,94,95\n95,99,95,98\n98,103,97,102"
 )
 
@@ -151,19 +188,16 @@ if st.button("ANALYSE CE + PE", type="primary"):
         ce_df = parse_candles(ce_text)
         pe_df = parse_candles(pe_text)
 
-        ce_signal = analyse(ce_df, "CE")
-        pe_signal = analyse(pe_df, "PE")
-
         st.session_state.signals = {
-            "CE": ce_signal,
-            "PE": pe_signal
+            "CE": analyse(ce_df, "CE"),
+            "PE": analyse(pe_df, "PE")
         }
 
     except Exception as e:
         st.error(f"Input Error: {e}")
 
 
-# ---------------- SIGNAL DISPLAY ----------------
+# SIGNAL DISPLAY
 if st.session_state.signals:
     st.subheader("2. BUY Signals")
 
@@ -172,6 +206,7 @@ if st.session_state.signals:
 
         if signal:
             st.success(f"{symbol} BUY SIGNAL")
+
             a, b, c = st.columns(3)
             a.metric("Entry", f"₹{signal['entry']:.2f}")
             b.metric("Stop Loss", f"₹{signal['sl']:.2f}")
@@ -179,14 +214,13 @@ if st.session_state.signals:
 
             st.write(
                 f"Red Candles: {signal['red_count']} | "
-                f"Risk: ₹{signal['risk']:.2f} | "
-                "Risk Reward: 1:2"
+                f"Risk: ₹{signal['risk']:.2f} | RR: 1:2"
             )
         else:
             st.warning(f"{symbol}: No BUY Signal")
 
 
-# ---------------- OPEN PAPER TRADE ----------------
+# PAPER TRADE ENTRY
 st.subheader("3. Paper Trading")
 
 if st.session_state.open_trade is None:
@@ -202,31 +236,29 @@ if st.session_state.open_trade is None:
             signal = st.session_state.signals[selected]
 
             st.session_state.trade_counter += 1
+
             st.session_state.open_trade = {
                 "id": st.session_state.trade_counter,
                 "symbol": selected,
                 "entry": signal["entry"],
                 "sl": signal["sl"],
                 "target": signal["target"],
-                "quantity": int(quantity),
-                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                "quantity": int(quantity)
             }
 
-            st.session_state.market_price = float(signal["entry"])
             st.rerun()
-
     else:
-        st.info("முதலில் CE அல்லது PE BUY Signal உருவாக்குங்கள்.")
+        st.info("முதலில் BUY Signal உருவாக்குங்கள்.")
 
 
-# ---------------- AUTO CLOSE ----------------
+# OPEN TRADE AND AUTO CLOSE
 trade = st.session_state.open_trade
 
 if trade is not None:
     st.divider()
     st.subheader("4. Open Paper Trade")
 
-    st.write(f"Trade: {trade['symbol']}")
+    st.write(f"Symbol: {trade['symbol']}")
     st.write(f"Entry: ₹{trade['entry']:.2f}")
     st.write(f"Stop Loss: ₹{trade['sl']:.2f}")
     st.write(f"Target: ₹{trade['target']:.2f}")
@@ -235,94 +267,96 @@ if trade is not None:
     current_price = st.number_input(
         "Current Option Price (Manual)",
         min_value=0.0,
-        value=float(st.session_state.market_price),
+        value=float(trade["entry"]),
         step=0.05,
-        key="market_price"
+        key=f"price_{trade['id']}"
     )
 
-    # தானாகவே SL அல்லது Target அடைந்தால் Close
-    exit_reason = None
+    reason = None
 
     if current_price <= trade["sl"]:
-        exit_reason = "STOP LOSS HIT"
+        reason = "STOP LOSS HIT"
     elif current_price >= trade["target"]:
-        exit_reason = "TARGET HIT"
+        reason = "TARGET HIT"
 
-    if exit_reason:
-        exit_price = float(current_price)
-        pnl = (exit_price - trade["entry"]) * trade["quantity"]
+    if reason:
+        try:
+            pnl = save_trade(trade, float(current_price), reason)
 
-        closed_trade = {
-            **trade,
-            "exit": exit_price,
-            "pnl": pnl,
-            "reason": exit_reason,
-            "close_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        }
+            st.session_state.open_trade = None
+            st.session_state.last_closed = {
+                "reason": reason,
+                "pnl": pnl
+            }
 
-        st.session_state.trades.append(closed_trade)
-        st.session_state.balance += pnl
-        st.session_state.open_trade = None
+            st.rerun()
 
-        st.session_state.last_closed = closed_trade
-        st.rerun()
+        except Exception as e:
+            st.error(f"Trade Save Error: {e}")
 
     else:
-        pnl = (current_price - trade["entry"]) * trade["quantity"]
+        pnl = (
+            current_price - trade["entry"]
+        ) * trade["quantity"]
 
         st.metric("Running P&L", f"₹{pnl:.2f}")
 
         if st.button("CLOSE PAPER TRADE"):
-            exit_price = float(current_price)
-            pnl = (exit_price - trade["entry"]) * trade["quantity"]
+            try:
+                pnl = save_trade(
+                    trade,
+                    float(current_price),
+                    "MANUAL CLOSE"
+                )
 
-            closed_trade = {
-                **trade,
-                "exit": exit_price,
-                "pnl": pnl,
-                "reason": "MANUAL CLOSE",
-                "close_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            }
+                st.session_state.open_trade = None
+                st.session_state.last_closed = {
+                    "reason": "MANUAL CLOSE",
+                    "pnl": pnl
+                }
 
-            st.session_state.trades.append(closed_trade)
-            st.session_state.balance += pnl
-            st.session_state.open_trade = None
-            st.session_state.last_closed = closed_trade
-            st.rerun()
+                st.rerun()
+
+            except Exception as e:
+                st.error(f"Trade Save Error: {e}")
 
 
-# ---------------- LAST CLOSED TRADE ----------------
+# LAST CLOSED TRADE
 if st.session_state.get("last_closed"):
     closed = st.session_state.last_closed
-    st.success(f"{closed['reason']} — Trade Automatically / Manually Closed")
+    st.success(closed["reason"])
     st.metric("Closed Trade P&L", f"₹{closed['pnl']:.2f}")
 
 
-# ---------------- ACCOUNT SUMMARY ----------------
+# ACCOUNT SUMMARY AND HISTORY
 st.divider()
 st.subheader("5. Account Summary")
 
-total_pnl = sum(t["pnl"] for t in st.session_state.trades)
+try:
+    history = get_history()
 
-a, b, c = st.columns(3)
-a.metric("Virtual Balance", f"₹{st.session_state.balance:.2f}")
-b.metric("Total P&L", f"₹{total_pnl:.2f}")
-c.metric("Completed Trades", len(st.session_state.trades))
+    total_pnl = sum(float(t["pnl"]) for t in history)
+    balance = starting_balance + total_pnl
 
+    a, b, c = st.columns(3)
+    a.metric("Virtual Balance", f"₹{balance:.2f}")
+    b.metric("Total P&L", f"₹{total_pnl:.2f}")
+    c.metric("Completed Trades", len(history))
 
-# ---------------- TRADE HISTORY ----------------
-st.subheader("6. Trade History")
+    st.subheader("6. Trade History")
 
-if st.session_state.trades:
-    history = pd.DataFrame(st.session_state.trades)
-    st.dataframe(history, use_container_width=True)
+    if history:
+        df_history = pd.DataFrame(history)
+        st.dataframe(df_history, use_container_width=True)
 
-    csv = history.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "Download Trade History",
-        data=csv,
-        file_name="nifty_trade_history.csv",
-        mime="text/csv"
-    )
-else:
-    st.info("இன்னும் Trade History இல்லை.")
+        st.download_button(
+            "Download Trade History",
+            df_history.to_csv(index=False).encode("utf-8"),
+            "nifty_trade_history.csv",
+            "text/csv"
+        )
+    else:
+        st.info("இன்னும் Trade History இல்லை.")
+
+except Exception as e:
+    st.error(f"Database Read Error: {e}")

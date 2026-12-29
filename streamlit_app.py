@@ -27,7 +27,6 @@ st.caption("CE / PE BUY • Paper Trading • Supabase Database")
 def get_supabase_client():
     supabase_url = st.secrets["SUPABASE_URL"]
     supabase_key = st.secrets["SUPABASE_KEY"]
-
     return create_client(supabase_url, supabase_key)
 
 
@@ -51,19 +50,17 @@ def get_open_trades():
         .order("id", desc=True)
         .execute()
     )
-
     return response.data or []
 
 
+# Get ALL trades: OPEN + CLOSED
 def get_trade_history():
     response = (
         supabase.table("paper_trades")
         .select("*")
-        .eq("status", "CLOSED")
         .order("id", desc=True)
         .execute()
     )
-
     return response.data or []
 
 
@@ -190,7 +187,7 @@ def analyze_candles(candle_text):
     if second_green["close"] <= first_green["high"]:
         return None, "BUY Signal இல்லை. இரண்டாவது Green candle close, முதல் Green high-க்கு மேல் இல்லை."
 
-    # Count consecutive red candles before the two green candles
+    # Find consecutive red candles before the two green candles
     red_candles = []
     index = last_index - 2
 
@@ -230,7 +227,7 @@ def analyze_candles(candle_text):
 
 
 # =========================================================
-# SIGNAL ANALYSIS SECTION
+# SIGNAL ANALYSIS
 # =========================================================
 
 st.divider()
@@ -246,7 +243,9 @@ quantity = st.number_input(
 col1, col2 = st.columns(2)
 
 
-# ---------------- CE SIGNAL ----------------
+# =========================================================
+# CE SIGNAL
+# =========================================================
 
 with col1:
 
@@ -307,7 +306,9 @@ with col1:
                 st.error(f"CE Save Error: {e}")
 
 
-# ---------------- PE SIGNAL ----------------
+# =========================================================
+# PE SIGNAL
+# =========================================================
 
 with col2:
 
@@ -499,24 +500,24 @@ st.subheader("💰 Account Summary")
 
 try:
 
-    history = get_trade_history()
+    all_trades = get_trade_history()
     open_trades_summary = get_open_trades()
 
-    # Realized P&L
+    # Only CLOSED trades count as Realized P&L
     realized_pnl = sum(
         float(trade.get("pnl") or 0)
-        for trade in history
+        for trade in all_trades
+        if trade.get("status") == "CLOSED"
     )
 
-    # Open P&L
+    # Calculate Open P&L
     open_pnl = 0.0
 
     for trade in open_trades_summary:
 
         trade_id = trade["id"]
-
         entry = float(trade["entry"])
-        quantity = int(trade["quantity"])
+        qty = int(trade["quantity"])
 
         current_price = float(
             st.session_state.get(
@@ -527,9 +528,8 @@ try:
 
         open_pnl += (
             current_price - entry
-        ) * quantity
+        ) * qty
 
-    # Total P&L and balance
     total_pnl = realized_pnl + open_pnl
 
     starting_balance = 100000.0
@@ -569,22 +569,30 @@ except Exception as e:
 
 
 # =========================================================
-# TRADE HISTORY
+# COMPLETE TRADE HISTORY - OPEN + CLOSED
 # =========================================================
 
 st.divider()
-st.subheader("📜 Trade History")
+st.subheader("📜 Complete Trade History")
 
 try:
 
-    history = get_trade_history()
+    all_trades = get_trade_history()
 
-    if history:
+    if all_trades:
 
-        history_df = pd.DataFrame(history)
+        history_df = pd.DataFrame(all_trades)
+
+        # Display readable status
+        if "status" in history_df.columns:
+
+            history_df["Trade Status"] = history_df["status"].apply(
+                lambda x: "🟢 OPEN" if x == "OPEN" else "🔴 CLOSED"
+            )
 
         display_columns = [
             "id",
+            "Trade Status",
             "symbol",
             "entry",
             "sl",
@@ -607,6 +615,24 @@ try:
             use_container_width=True,
             hide_index=True
         )
+
+        st.caption(f"Total Trades: {len(all_trades)}")
+
+        # Trade count summary
+        open_count = sum(
+            1 for trade in all_trades
+            if trade.get("status") == "OPEN"
+        )
+
+        closed_count = sum(
+            1 for trade in all_trades
+            if trade.get("status") == "CLOSED"
+        )
+
+        count1, count2 = st.columns(2)
+
+        count1.metric("Open Trades", open_count)
+        count2.metric("Closed Trades", closed_count)
 
     else:
         st.info("Trade History காலியாக உள்ளது.")

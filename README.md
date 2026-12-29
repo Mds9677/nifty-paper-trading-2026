@@ -1,0 +1,1 @@
+# nifty-paper-trading-2026
